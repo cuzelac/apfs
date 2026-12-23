@@ -1336,7 +1336,10 @@ fn edit(
     // This is the last transaction of a one-shot edit. Readers that start
     // from block zero should see the same checkpoint as a fresh open.
     if let Err(e) = next.record_clean_unmount() {
-        eprintln!("apfuse: checkpoint {after} committed but recording a clean unmount failed");
+        eprintln!(
+            "apfuse: checkpoint {after} committed, but recording a clean unmount failed ({e}). \
+             The change is on disk. Do not repeat the command."
+        );
         return Err(e);
     }
     println!("checkpoint {before} -> {after}");
@@ -1997,6 +2000,42 @@ mod tests {
         let cx = Container::open(dev.clone()).expect("reopen");
         assert!(cx.xid() > before);
         assert_eq!(block_zero_xid(&dev, cx.block_size()), cx.xid());
+    }
+
+    #[test]
+    fn edit_in_second_volume_updates_block_zero_on_16k_container() {
+        let dev = Arc::new(MemDev(Mutex::new(vec![0; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev.clone(),
+            FormatOptions {
+                block_size: 16384,
+                max_file_systems: Some(2),
+                initial_volume: Some(VolumeOptions::new("First")),
+                ..FormatOptions::default()
+            },
+        )
+        .unwrap();
+        let first = cx.volume_slots()[0].1;
+        let (second, cx) =
+            apfuse_fs::manage::create_volume(&cx, VolumeOptions::new("Second")).unwrap();
+        let before = cx.xid();
+        let target = VolumeTarget {
+            device: dev.clone(),
+            selector: VolumeSelector {
+                slot: Some(1),
+                uuid: None,
+            },
+        };
+        make(target, 0o644, "/hello".into(), false).expect("create in second volume");
+
+        let cx = Container::open(dev.clone()).unwrap();
+        assert!(cx.xid() > before);
+        assert_eq!(block_zero_xid(&dev, cx.block_size()), cx.xid());
+        for (oid, expected) in [(first, false), (second, true)] {
+            let vol = apfuse_fs::Volume::open(&cx, oid).unwrap();
+            let found = vol.lookup(ino::ROOT_DIR, b"hello").unwrap().is_some();
+            assert_eq!(found, expected);
+        }
     }
 
     #[test]
