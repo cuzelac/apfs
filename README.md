@@ -20,15 +20,15 @@ the only copy of anything you care about.** Each point says what it rests on;
 "untested" means no run has covered it.
 
 Mounting and writing
-- **Writing:** a volume without encryption mounts for writing unless
-  `-o ro` is given, in the kernel module and in the FUSE mount
-  (`apfuse-mount`). Writing an encrypted volume needs `-o experiment` in
-  both; without it the volume mounts read-only and the kernel log or
-  `apfuse-mount` says why (`crates/apfs-kmod/src/mount.rs`,
-  `crates/apfuse-fuse/src/mount.rs`). A volume made by macOS 27 carries
-  incompatible feature 0x40, which is not understood for writing yet; it
-  also mounts read-only, with a note, whatever was asked for, and so do
-  sealed System volumes and snapshots. Writes are covered by the KVM suites
+- **Writing:** use `-o ro` if you only want to read. The kernel module and
+  `apfuse-mount` request write access by default, even for encrypted
+  volumes. An encrypted volume falls back to read-only unless you also
+  specify `-o experiment`. Snapshots, sealed System volumes and volumes
+  with incompatible feature `0x40`
+  remain read-only even with `experiment`. On a read-only fallback the
+  kernel logs the reason in `dmesg` and `apfuse-mount` prints it on stderr
+  (`crates/apfs-kmod/src/mount.rs`, `crates/apfuse-fuse/src/mount.rs`).
+  Writes are covered by the KVM suites
   (write, crash, fsx, ENOSPC, namespace, FUSE:
   [docs/kvm-write-suites.md](docs/kvm-write-suites.md)) and by bare-metal
   runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).
@@ -74,8 +74,6 @@ Encrypted volumes
   key and one with a passphrase. That run overrode the 0x40 refusal below
   locally and predates apfs-linux-rs#37, so it does not cover the current
   code.
-- A writable kernel mount of an encrypted volume whose keys the platform
-  cannot write with is refused with `EROFS` (`crates/apfs-kmod/src/mount.rs`).
 - **Snapshots of encrypted volumes** mount read-only with the live volume's
   passphrase or Secure Enclave keys. One that was encrypted another way than
   the live volume is now, or whose volume is changing keys, is refused.
@@ -85,12 +83,14 @@ Other limits
   codecs return an error. Nothing is written compressed: writing to a
   compressed file expands it and stores it uncompressed
   (`crates/apfs-kmod/src/data.rs`, `make_writable`).
-- **Volumes made by macOS 27 cannot be written.** macOS 27 sets
-  incompatible feature 0x40 on every volume it creates, its own Data
-  volume and FileVault Data volumes included. Reading ignores it, but a
-  writable mount refuses the volume with `EOPNOTSUPP` until the feature is
-  understood (`crates/apfuse-fs/src/volume.rs`). Mount such a volume with
-  `-o ro`.
+- **macOS 27 volumes with feature `0x40` cannot be written.** This bit
+  was observed on the Data volume and volumes created with
+  `diskutil apfs addVolume`. The `newfs_apfs` test images did not carry
+  it (`crates/apfuse-fs/src/volume.rs`). If this is the only unsupported
+  incompatible bit, the engine refuses a writable open and the mount
+  frontends fall back to read-only as described above. Other unknown
+  incompatible bits prevent reading too. The kernel returns `EOPNOTSUPP`
+  (`crates/apfs-kmod/src/errno.rs`).
 - **Sealed System volumes** are read-only; writing one is refused.
 - **Snapshots made by Linux are new.** Creating and deleting snapshots from
   Linux is covered by the KVM suites and checked with macOS's `fsck_apfs`
