@@ -137,11 +137,13 @@ opening its backing file in a writer.
 
 ## Mounting it
 
+Back up first. Use `-o ro` to read only. Otherwise the driver requests
+write access, even for encrypted volumes.
+
     sudo mount -t apfs -o ro /dev/loop0 /mnt/apfs
 
-Back up first. Use `-o ro` to read only. Otherwise the driver requests
-write access. A container can hold several volumes. Use `volume=n` to
-pick one, counting from zero:
+A container can hold several volumes. Use `volume=n` to pick one,
+counting from zero:
 
     sudo mount -t apfs -o ro,volume=1 /dev/nvme0n1p2 /mnt/apfs
 
