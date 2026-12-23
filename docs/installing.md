@@ -139,8 +139,9 @@ opening its backing file in a writer.
 
     sudo mount -t apfs -o ro /dev/loop0 /mnt/apfs
 
-Read-only is the default and needs no argument. A container holds several
-volumes; `-o volume=n` picks one, counting from zero:
+Back up first. Use `-o ro` to read only. Otherwise the driver requests
+write access. A container can hold several volumes. Use `volume=n` to
+pick one, counting from zero:
 
     sudo mount -t apfs -o ro,volume=1 /dev/nvme0n1p2 /mnt/apfs
 
@@ -156,7 +157,7 @@ an already-open descriptor instead:
 
 The descriptor must contain only the password bytes. The mount helper reads its password from the descriptor.
 
-A volume without encryption mounts for writing unless you say `ro`:
+To mount a disposable, unencrypted image for writing:
 
     sudo mount -t apfs -o loop scratch.img /mnt/apfs
 
@@ -164,11 +165,16 @@ Writing an encrypted volume is newer, and takes `experiment` as well:
 
     sudo mount -t apfs -o loop,rw,experiment scratch.img /mnt/apfs
 
-A volume the driver will not write mounts read-only instead of failing, and
-the kernel log (`dmesg`) says why: an encrypted volume without `experiment`,
-a sealed System volume, a snapshot, or a volume made by macOS 27 (it carries
-incompatible feature 0x40, which is not understood for writing yet). Back
-up first, and mount with `ro` anything you only mean to read.
+Check the effective mount options before assuming a successful mount is
+writable:
+
+    findmnt --mountpoint /mnt/apfs --noheadings --output OPTIONS
+
+Look for `ro` or `rw`. The kernel logs the reason for a read-only fallback
+in `dmesg`. Examples include an encrypted volume without `experiment`,
+a sealed System volume, a snapshot and incompatible feature `0x40` seen
+on macOS 27 Data volumes. Other unsupported incompatible bits can prevent
+the mount altogether.
 
 In `/etc/fstab`, if you have decided:
 
