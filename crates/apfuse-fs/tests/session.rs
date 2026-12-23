@@ -48,11 +48,29 @@ impl Device for MemDevice {
     }
 }
 
-fn corpus(name: &str) -> Option<Vec<u8>> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../harness/corpus")
-        .join(name);
-    std::fs::read(p).ok()
+// Keep using the macOS image when present. These tests create their own
+// files, so a fresh volume is enough on builders without the corpus.
+fn written_image() -> Vec<u8> {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../harness/corpus/written.img");
+    match std::fs::read(path) {
+        Ok(image) => return image,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("reading written.img: {e}"),
+    }
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0; 16 * 1024 * 1024])));
+    format_container(
+        dev.clone(),
+        FormatOptions {
+            initial_volume: Some(VolumeOptions::new("Session")),
+            ..FormatOptions::default()
+        },
+    )
+    .expect("format in-memory fixture");
+    let MemDevice(image) = Arc::into_inner(dev).expect("formatter released the device");
+    image.into_inner().expect("not poisoned")
 }
 
 const FILE: NewFile = NewFile {
@@ -64,10 +82,7 @@ const FILE: NewFile = NewFile {
 
 #[test]
 fn readers_see_the_open_transaction_before_it_is_published() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("a real image opens"));
     let (_, oid) = *cx.volume_slots().first().expect("a volume");
@@ -188,15 +203,20 @@ fn readers_see_the_open_transaction_before_it_is_published() {
     assert_eq!(vol.read(&inode, 0, &mut out).expect("read"), small.len());
     assert_eq!(out, small);
 
-    // The volume names this engine as the last to change it, in the
-    // checkpoint it published, with what changed it before one entry on.
+    // Consecutive checkpoints by the same writer share one history entry.
+    // An image already written by this engine keeps its previous writer.
     let sb = vol.superblock();
     let me = &sb.modified_by[0];
     assert!(me.name().starts_with(b"apfs-linux-rs ("), "{:?}", me.name());
     assert_eq!(me.last_xid.get(), sb.o.xid.get());
     assert_ne!(me.timestamp.get(), 0);
-    assert_eq!(sb.modified_by[1].name(), before[0].name());
-    assert_eq!(sb.modified_by[1].last_xid.get(), before[0].last_xid.get());
+    let previous = if before[0].id == me.id {
+        &before[1]
+    } else {
+        &before[0]
+    };
+    assert_eq!(sb.modified_by[1].id, previous.id);
+    assert_eq!(sb.modified_by[1].last_xid.get(), previous.last_xid.get());
     if sb.cloneinfo_id_epoch.get() != 0 {
         assert_eq!(sb.cloneinfo_xid.get(), me.last_xid.get());
     }
@@ -204,10 +224,7 @@ fn readers_see_the_open_transaction_before_it_is_published() {
 
 #[test]
 fn session_snapshot_create_list_rw_delete_lifecycle() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -315,10 +332,7 @@ fn session_snapshot_create_list_rw_delete_lifecycle() {
 
 #[test]
 fn written_clips_and_drops_blocks_past_truncated_size() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -379,10 +393,7 @@ fn written_clips_and_drops_blocks_past_truncated_size() {
 
 #[test]
 fn set_length_and_truncate_discard_post_eof_prealloc_at_same_size() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -420,10 +431,7 @@ fn set_length_and_truncate_discard_post_eof_prealloc_at_same_size() {
 
 #[test]
 fn fallocate_reclaims_queued_free_blocks_before_enospc() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -487,10 +495,7 @@ fn fallocate_reclaims_queued_free_blocks_before_enospc() {
 
 #[test]
 fn promised_blocks_excludes_already_allocated_extents() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -541,10 +546,7 @@ fn promised_blocks_excludes_already_allocated_extents() {
 
 #[test]
 fn snapshot_edits_publish_atomically_before_releasing_lock() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -627,10 +629,7 @@ fn snapshot_edits_publish_atomically_before_releasing_lock() {
 
 #[test]
 fn resource_fork_enospc_reverts_cleanly_and_interior_nul_xattr_rejected() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -717,10 +716,7 @@ fn resource_fork_enospc_reverts_cleanly_and_interior_nul_xattr_rejected() {
 
 #[test]
 fn fragmented_reap_and_truncate_drain_free_queue() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -875,10 +871,7 @@ fn fragmented_reap_and_truncate_drain_free_queue() {
 
 #[test]
 fn clone_range_batch_splits_fragmented_clone_across_steps() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -958,10 +951,7 @@ fn clone_range_batch_splits_fragmented_clone_across_steps() {
 
 #[test]
 fn rename_noreplace_rejects_same_and_respelled_name() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -1008,10 +998,7 @@ fn rename_noreplace_rejects_same_and_respelled_name() {
 
 #[test]
 fn setid_bits_preserved_for_mandatory_lock_and_internal_writes() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -1085,10 +1072,7 @@ fn setid_bits_preserved_for_mandatory_lock_and_internal_writes() {
 
 #[test]
 fn snapshot_create_initializes_missing_snap_meta_tree() {
-    let Some(mut image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let mut image = written_image();
     let (oid, sb_paddr, bs) = {
         let dev = Arc::new(MemDevice(Mutex::new(image.clone()))) as Arc<dyn Device>;
         let cx = Container::open(dev).expect("open container");
@@ -1140,10 +1124,7 @@ fn snapshot_create_initializes_missing_snap_meta_tree() {
 
 #[test]
 fn keep_size_prealloc_preserved_across_set_length_and_writeback() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image)));
     let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -1293,10 +1274,7 @@ fn keep_size_prealloc_preserved_across_set_length_and_writeback() {
 
 #[test]
 fn out_of_order_writeback_into_keep_size_prealloc_preserves_data() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image)));
     let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open container"));
     let (_, oid) = *cx.volume_slots().first().expect("volume");
@@ -1364,10 +1342,7 @@ fn out_of_order_writeback_into_keep_size_prealloc_preserves_data() {
 
 #[test]
 fn unknown_post_eof_extent_on_full_volume_does_not_break_session() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     let dev = Arc::new(MemDevice(Mutex::new(image)));
     let bs;
     let id;
@@ -1491,10 +1466,7 @@ fn unknown_post_eof_extent_on_full_volume_does_not_break_session() {
 
 #[test]
 fn keep_size_allocate_over_foreign_post_eof_extent_does_not_leak_stale_bytes() {
-    let Some(image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let image = written_image();
     for use_set_length in [true, false] {
         let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
         let bs;
