@@ -1962,8 +1962,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn edit_leaves_the_latest_checkpoint_in_block_zero() {
+    fn edit_fixture() -> (Arc<MemDev>, u64) {
         let dev = Arc::new(MemDev(Mutex::new(vec![0; 4 * 1024 * 1024])));
         let before = format_container(
             dev.clone(),
@@ -1974,6 +1973,20 @@ mod tests {
         )
         .expect("format")
         .xid();
+        (dev, before)
+    }
+
+    fn block_zero_xid(dev: &MemDev, block_size: usize) -> u64 {
+        let image = dev.0.lock().unwrap();
+        let block = &image[..block_size];
+        assert!(apfuse_core::checksum::verify(block));
+        let sb = apfuse_core::pod::get::<apfuse_core::nx::NxSuperblock>(block).unwrap();
+        sb.o.xid.get()
+    }
+
+    #[test]
+    fn edit_leaves_the_latest_checkpoint_in_block_zero() {
+        let (dev, before) = edit_fixture();
         let target = VolumeTarget {
             device: dev.clone(),
             selector: VolumeSelector::default(),
@@ -1983,11 +1996,45 @@ mod tests {
         // Reopening alone can find the new checkpoint even with stale block zero.
         let cx = Container::open(dev.clone()).expect("reopen");
         assert!(cx.xid() > before);
-        let image = dev.0.lock().unwrap();
-        let block = &image[..cx.block_size()];
-        assert!(apfuse_core::checksum::verify(block));
-        let sb = apfuse_core::pod::get::<apfuse_core::nx::NxSuperblock>(block).unwrap();
-        assert_eq!(sb.o.xid.get(), cx.xid());
+        assert_eq!(block_zero_xid(&dev, cx.block_size()), cx.xid());
+    }
+
+    #[test]
+    fn edit_reports_a_failed_clean_unmount_after_commit() {
+        struct RejectBlockZero(Arc<MemDev>);
+
+        impl Device for RejectBlockZero {
+            fn size(&self) -> Option<u64> {
+                self.0.size()
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                if offset == 0 {
+                    return Err(std::io::Error::other("block zero write failed"));
+                }
+                self.0.write_at(offset, buf)
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        let (dev, before) = edit_fixture();
+        let target = VolumeTarget {
+            device: Arc::new(RejectBlockZero(dev.clone())),
+            selector: VolumeSelector::default(),
+        };
+        let result = make(target, 0o644, "/hello".into(), false);
+        assert_eq!(result, Err(apfuse_core::Error::Io));
+
+        // The caller cannot assume a failed command left the name free.
+        let cx = Container::open(dev.clone()).expect("reopen");
+        assert!(cx.xid() > before);
+        let vol = apfuse_fs::Volume::open(&cx, cx.volume_slots()[0].1).unwrap();
+        assert!(vol.lookup(ino::ROOT_DIR, b"hello").unwrap().is_some());
+        assert_eq!(block_zero_xid(&dev, cx.block_size()), before);
     }
 
     #[test]
