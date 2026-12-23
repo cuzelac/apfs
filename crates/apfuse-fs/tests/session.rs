@@ -51,14 +51,21 @@ impl Device for MemDevice {
 // Keep using the macOS image when present. These tests create their own
 // files, so a fresh volume is enough on builders without the corpus.
 fn written_image() -> Vec<u8> {
-    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
-
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../harness/corpus/written.img");
     match std::fs::read(path) {
         Ok(image) => return image,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => panic!("reading written.img: {e}"),
     }
+
+    eprintln!("written.img absent, using an in-memory APFS volume");
+    let MemDevice(image) =
+        Arc::into_inner(formatted_device()).expect("formatter released the device");
+    image.into_inner().expect("not poisoned")
+}
+
+fn formatted_device() -> Arc<MemDevice> {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
 
     let dev = Arc::new(MemDevice(Mutex::new(vec![0; 16 * 1024 * 1024])));
     format_container(
@@ -69,8 +76,7 @@ fn written_image() -> Vec<u8> {
         },
     )
     .expect("format in-memory fixture");
-    let MemDevice(image) = Arc::into_inner(dev).expect("formatter released the device");
-    image.into_inner().expect("not poisoned")
+    dev
 }
 
 const FILE: NewFile = NewFile {
@@ -219,6 +225,53 @@ fn readers_see_the_open_transaction_before_it_is_published() {
     assert_eq!(sb.modified_by[1].last_xid.get(), previous.last_xid.get());
     if sb.cloneinfo_id_epoch.get() != 0 {
         assert_eq!(sb.cloneinfo_xid.get(), me.last_xid.get());
+    }
+}
+
+#[test]
+fn consecutive_checkpoints_preserve_the_previous_writer() {
+    use apfuse_core::volume::ApfsSuperblock;
+
+    // A blank history cannot distinguish a shift from an overwrite. Seed a
+    // different writer on a synthetic device and reopen to bypass the cache.
+    let dev = formatted_device();
+    let (oid, previous) = {
+        let cx = Container::open(dev.clone()).unwrap();
+        let oid = cx.volume_slots()[0].1;
+        let start = cx.resolve(cx.omap(), oid).unwrap() as usize * cx.block_size();
+        let mut image = dev.0.lock().unwrap();
+        let block = &mut image[start..start + cx.block_size()];
+        let sb = apfuse_core::pod::read_mut::<ApfsSuperblock>(block).unwrap();
+        let previous = sb.formatted_by;
+        assert!(!previous.name().is_empty());
+        sb.modified_by[0] = previous;
+        sb.cloneinfo_id_epoch = sb.next_obj_id;
+        sb.cloneinfo_xid = sb.o.xid;
+        apfuse_core::checksum::seal(block);
+        (oid, previous)
+    };
+
+    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    let session = Session::open(cx, oid, None, false).unwrap();
+    let mut last = previous.last_xid.get();
+    for name in [b"one", b"two"] {
+        session
+            .change(Edit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, name, FILE)
+            })
+            .unwrap();
+        session.sync().unwrap();
+        let cx = Container::open(dev.clone()).unwrap();
+        let vol = Volume::open(&cx, oid).unwrap();
+        let sb = vol.superblock();
+        assert!(sb.o.xid.get() > last);
+        last = sb.o.xid.get();
+        assert_ne!(sb.modified_by[0].id, previous.id);
+        assert_eq!(sb.modified_by[0].last_xid.get(), last);
+        assert_eq!(sb.modified_by[1].id, previous.id);
+        assert_eq!(sb.modified_by[1].last_xid, previous.last_xid);
+        assert_ne!(sb.cloneinfo_id_epoch.get(), 0);
+        assert_eq!(sb.cloneinfo_xid.get(), last);
     }
 }
 
