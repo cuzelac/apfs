@@ -1332,7 +1332,13 @@ fn edit(
     change(&mut writer, &mut txn)?;
     let (oid, paddr) = writer.finish(&mut txn)?;
     txn.container_omap_put(oid, paddr)?;
-    let (after, _) = txn.commit()?;
+    let (after, next) = txn.commit()?;
+    // This is the last transaction of a one-shot edit. Readers that start
+    // from block zero should see the same checkpoint as a fresh open.
+    if let Err(e) = next.record_clean_unmount() {
+        eprintln!("apfuse: checkpoint {after} committed but recording a clean unmount failed");
+        return Err(e);
+    }
     println!("checkpoint {before} -> {after}");
     Ok(())
 }
@@ -1954,6 +1960,34 @@ mod tests {
         fn flush(&self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn edit_leaves_the_latest_checkpoint_in_block_zero() {
+        let dev = Arc::new(MemDev(Mutex::new(vec![0; 4 * 1024 * 1024])));
+        let before = format_container(
+            dev.clone(),
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("CliTest")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format")
+        .xid();
+        let target = VolumeTarget {
+            device: dev.clone(),
+            selector: VolumeSelector::default(),
+        };
+        make(target, 0o644, "/hello".into(), false).expect("create");
+
+        // Reopening alone can find the new checkpoint even with stale block zero.
+        let cx = Container::open(dev.clone()).expect("reopen");
+        assert!(cx.xid() > before);
+        let image = dev.0.lock().unwrap();
+        let block = &image[..cx.block_size()];
+        assert!(apfuse_core::checksum::verify(block));
+        let sb = apfuse_core::pod::get::<apfuse_core::nx::NxSuperblock>(block).unwrap();
+        assert_eq!(sb.o.xid.get(), cx.xid());
     }
 
     #[test]
